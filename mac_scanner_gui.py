@@ -2,9 +2,10 @@
 """
 MAC Vendor Scanner - GUI edition.
 
-Scans a local subnet for devices matching a vendor MAC prefix.
-Runs nmap via the passwordless sudo rule created by install.sh,
-so no sudo password prompt is needed at scan time.
+Scans a local subnet and lists devices — every device, or only those
+matching a vendor MAC prefix (typed directly or picked from your saved
+vendors). Runs nmap via the passwordless sudo rule created by
+install.sh, so no sudo password prompt is needed at scan time.
 """
 
 import os
@@ -14,12 +15,16 @@ import subprocess
 import sys
 import ipaddress
 
+from vendor_store import add_vendor, load_vendors, remove_vendor, resolve_prefix
+
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QGridLayout,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
@@ -104,28 +109,39 @@ def calc_subnet(ip, netmask):
     return str(ipaddress.IPv4Network(f"{ip}/{cidr}", strict=False))
 
 
-def normalize_mac_prefix(raw):
-    """Normalize a vendor MAC prefix to '0C:38:3E' form. None if invalid."""
-    clean = re.sub(r"[^0-9a-fA-F]", "", raw)
-    if len(clean) < 4 or len(clean) > 6 or len(clean) % 2 != 0:
-        return None
-    pairs = [clean[i:i + 2].upper() for i in range(0, len(clean), 2)]
-    return ":".join(pairs)
-
-
 # ---------------------------------------------------------------- nmap
 
 def parse_nmap_results(stdout, prefix):
-    """Pair each IP with its MAC and filter by prefix."""
+    """Pair each IP with its MAC; prefix None keeps every device found."""
     results = []
     current_ip = None
     current_host = None
+    current_mac = None
+    current_vendor = None
+
+    def flush_host():
+        """Emit the pending host (if any) and reset the block."""
+        nonlocal current_ip, current_host, current_mac, current_vendor
+        if current_ip is None:
+            return
+        if prefix is None or (current_mac and current_mac.startswith(prefix)):
+            results.append({
+                "ip": current_ip,
+                "hostname": current_host,
+                "mac": current_mac,
+                "vendor": current_vendor or "Unknown",
+            })
+        current_ip = None
+        current_host = None
+        current_mac = None
+        current_vendor = None
 
     for line in stdout.splitlines():
         report = re.search(
             r"Nmap scan report for\s+(?:(\S+)\s+\()?(\d+\.\d+\.\d+\.\d+)", line
         )
         if report:
+            flush_host()
             current_host = report.group(1)
             current_ip = report.group(2)
             continue
@@ -135,16 +151,10 @@ def parse_nmap_results(stdout, prefix):
             line, re.IGNORECASE,
         )
         if mac and current_ip:
-            addr = mac.group(1).upper()
-            if addr.startswith(prefix):
-                results.append({
-                    "ip": current_ip,
-                    "hostname": current_host,
-                    "mac": addr,
-                    "vendor": mac.group(2) or "Unknown",
-                })
-            current_ip = None
-            current_host = None
+            current_mac = mac.group(1).upper()
+            current_vendor = mac.group(2)
+
+    flush_host()
 
     return results
 
@@ -214,13 +224,14 @@ class MainWindow(QMainWindow):
         self.nmap_bin = shutil.which("nmap") or "/usr/bin/nmap"
         self.interfaces = []
         self.scan_thread = None
+        self.last_prefix = None
 
         central = QWidget()
         layout = QVBoxLayout(central)
         layout.setContentsMargins(16, 16, 16, 12)
         layout.setSpacing(10)
 
-        header = QLabel("Scan your LAN for devices by vendor MAC prefix")
+        header = QLabel("Scan your LAN for devices by vendor MAC prefix — or leave it blank to list everything")
         header.setStyleSheet("font-size: 15pt; font-weight: 600;")
         layout.addWidget(header)
 
@@ -236,15 +247,26 @@ class MainWindow(QMainWindow):
         self.btn_refresh.clicked.connect(self.refresh_interfaces)
         form.addWidget(self.btn_refresh, 0, 2)
 
-        form.addWidget(QLabel("Vendor MAC prefix:"), 1, 0)
+        form.addWidget(QLabel("Vendor prefix (blank = all):"), 1, 0)
         self.edit_prefix = QLineEdit()
-        self.edit_prefix.setPlaceholderText("e.g. 0c38ab, 0C:38:AB, 0c-38-ab")
+        self.edit_prefix.setPlaceholderText(
+            "blank = scan all devices · e.g. 0c38ab, 0C:38:AB, 0c-38-ab"
+        )
         self.edit_prefix.returnPressed.connect(self.start_scan)
         form.addWidget(self.edit_prefix, 1, 1)
         self.btn_scan = QPushButton("Scan")
         self.btn_scan.setDefault(True)
         self.btn_scan.clicked.connect(self.on_scan_button)
         form.addWidget(self.btn_scan, 1, 2)
+
+        form.addWidget(QLabel("Saved vendors:"), 2, 0)
+        self.combo_vendor = QComboBox()
+        self.combo_vendor.setMinimumWidth(320)
+        self.combo_vendor.currentIndexChanged.connect(self.on_vendor_selected)
+        form.addWidget(self.combo_vendor, 2, 1)
+        self.btn_vendors = QPushButton("Manage…")
+        self.btn_vendors.clicked.connect(self.manage_vendors)
+        form.addWidget(self.btn_vendors, 2, 2)
 
         layout.addLayout(form)
 
@@ -272,6 +294,7 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central)
         self.refresh_interfaces()
+        self.rebuild_vendor_combo()
 
         if not shutil.which("nmap"):
             QMessageBox.warning(
@@ -318,16 +341,21 @@ class MainWindow(QMainWindow):
             self.start_scan()
 
     def start_scan(self):
-        prefix = normalize_mac_prefix(self.edit_prefix.text().strip())
-        if not prefix:
-            QMessageBox.warning(
-                self,
-                "Invalid prefix",
-                "Enter a vendor MAC prefix of 4-6 hex characters\n"
-                "(the first 2-3 octets), e.g. 0c38ab",
-            )
-            self.edit_prefix.setFocus()
-            return
+        text = self.edit_prefix.text().strip()
+        if text:
+            prefix = resolve_prefix(text)  # saved vendor name first, then raw prefix
+            if not prefix:
+                QMessageBox.warning(
+                    self,
+                    "Invalid prefix",
+                    "Enter a vendor MAC prefix of 4-6 hex characters\n"
+                    "(the first 2-3 octets), e.g. 0c38ab, or the name\n"
+                    "of a saved vendor. Leave it blank to scan all devices.",
+                )
+                self.edit_prefix.setFocus()
+                return
+        else:
+            prefix = None  # no filter: list every device found
 
         subnet = self.current_subnet()
         if not subnet:
@@ -336,11 +364,17 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self.last_prefix = prefix
         self.table.setRowCount(0)
         self.btn_scan.setText("Cancel")
-        self.statusBar().showMessage(
-            f"Scanning {subnet} for MAC prefix {prefix} — this may take a moment…"
-        )
+        if prefix:
+            self.statusBar().showMessage(
+                f"Scanning {subnet} for MAC prefix {prefix} — this may take a moment…"
+            )
+        else:
+            self.statusBar().showMessage(
+                f"Scanning {subnet} for all devices — this may take a moment…"
+            )
 
         self.scan_thread = ScanThread(self.nmap_bin, subnet, prefix)
         self.scan_thread.results_ready.connect(self.on_results)
@@ -361,9 +395,9 @@ class MainWindow(QMainWindow):
         for row, dev in enumerate(results):
             values = [
                 dev["ip"],
-                dev["mac"],
+                dev["mac"] or "—",
                 dev["hostname"] or "—",
-                dev["vendor"],
+                dev["vendor"] or "—",
             ]
             for col, val in enumerate(values):
                 item = QTableWidgetItem(val)
@@ -375,8 +409,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Found {len(results)} device(s) — done"
             )
-        else:
+        elif self.last_prefix:
             self.statusBar().showMessage("No matching devices found")
+        else:
+            self.statusBar().showMessage("No devices found")
 
     def on_cell_clicked(self, row, col):
         """Copy a results field to the clipboard on click."""
@@ -389,9 +425,120 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(text)
         self.statusBar().showMessage(f"Copied: {text}", 2000)
 
+    # --- saved vendors ---
+
+    def rebuild_vendor_combo(self):
+        """Refresh the saved-vendor dropdown from the vendor store."""
+        combo = self.combo_vendor
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("— pick a saved vendor —", None)
+        vendors = load_vendors()
+        for name in sorted(vendors, key=str.lower):
+            combo.addItem(name, vendors[name])
+        combo.blockSignals(False)
+
+    def on_vendor_selected(self):
+        """Load the selected saved vendor's prefix into the prefix field."""
+        prefix = self.combo_vendor.currentData()
+        if prefix:
+            self.edit_prefix.setText(prefix)
+            self.statusBar().showMessage(
+                f"Loaded {prefix} — press Scan to run", 4000
+            )
+
+    def manage_vendors(self):
+        """Open the saved-vendor editor; refresh the dropdown when it closes."""
+        dialog = VendorDialog(self)
+        dialog.exec()
+        self.rebuild_vendor_combo()
+
     def on_error(self, message):
         self.statusBar().showMessage("Scan failed")
         QMessageBox.critical(self, "Scan failed", message)
+
+
+class VendorDialog(QDialog):
+    """Editor for saved vendors: a friendly name mapped to a MAC prefix."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Saved vendors")
+        self.resize(440, 380)
+
+        layout = QVBoxLayout(self)
+
+        self.table = QTableWidget(0, 2)
+        self.table.setHorizontalHeaderLabels(["Vendor name", "MAC prefix"])
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setAlternatingRowColors(True)
+        layout.addWidget(self.table, 1)
+
+        form = QGridLayout()
+        form.addWidget(QLabel("Name:"), 0, 0)
+        self.edit_name = QLineEdit()
+        self.edit_name.setPlaceholderText("e.g. Fanvil")
+        form.addWidget(self.edit_name, 0, 1)
+        form.addWidget(QLabel("MAC prefix:"), 1, 0)
+        self.edit_prefix = QLineEdit()
+        self.edit_prefix.setPlaceholderText(
+            "first 2-3 octets, e.g. 0c383e, 0C:38:3E"
+        )
+        form.addWidget(self.edit_prefix, 1, 1)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(6)
+        layout.addLayout(form)
+
+        buttons = QHBoxLayout()
+        self.btn_add = QPushButton("Add")
+        self.btn_add.clicked.connect(self.on_add)
+        self.btn_remove = QPushButton("Remove selected")
+        self.btn_remove.clicked.connect(self.on_remove)
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.accept)
+        buttons.addWidget(self.btn_add)
+        buttons.addWidget(self.btn_remove)
+        buttons.addStretch(1)
+        buttons.addWidget(self.btn_close)
+        layout.addLayout(buttons)
+
+        self.reload()
+        self.edit_name.setFocus()
+
+    def reload(self):
+        self.table.setRowCount(0)
+        vendors = load_vendors()
+        for name in sorted(vendors, key=str.lower):
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            self.table.setItem(row, 0, QTableWidgetItem(name))
+            self.table.setItem(row, 1, QTableWidgetItem(vendors[name]))
+
+    def on_add(self):
+        name, prefix, err = add_vendor(
+            self.edit_name.text(), self.edit_prefix.text()
+        )
+        if err:
+            QMessageBox.warning(self, "Invalid vendor", err)
+            return
+        self.reload()
+        self.edit_name.clear()
+        self.edit_prefix.clear()
+        self.edit_name.setFocus()
+
+    def on_remove(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        name = self.table.item(row, 0).text()
+        if remove_vendor(name):
+            self.reload()
+        else:
+            QMessageBox.warning(self, "Remove failed", f"Could not remove '{name}'.")
 
 
 def main():

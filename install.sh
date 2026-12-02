@@ -38,6 +38,7 @@ echo -e "${YELLOW}[1/5] Installing application files...${NC}"
 mkdir -p "$INSTALL_DIR"
 cp "$SCRIPT_DIR/mac_scanner_gui.py" "$INSTALL_DIR/"
 cp "$SCRIPT_DIR/mac_scanner.py" "$INSTALL_DIR/"
+cp "$SCRIPT_DIR/vendor_store.py" "$INSTALL_DIR/"
 cp "$SCRIPT_DIR/icon.svg" "$INSTALL_DIR/"
 chmod 755 "$INSTALL_DIR/mac_scanner_gui.py"
 

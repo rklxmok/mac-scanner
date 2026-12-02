@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 MAC Vendor Scanner
-Scans a local subnet for devices matching a specific vendor MAC prefix.
-Uses nmap under the hood with a clean interactive CLI.
+Scans a local subnet and lists devices — every device, or only those
+matching a vendor MAC prefix (typed directly or picked from your saved
+vendors). Uses nmap under the hood with a clean interactive CLI.
 """
 
 import subprocess
@@ -10,6 +11,8 @@ import re
 import sys
 import getpass
 import ipaddress
+
+from vendor_store import add_vendor, load_vendors, remove_vendor, resolve_prefix
 
 
 def get_interfaces():
@@ -91,23 +94,6 @@ def netmask_to_cidr(netmask):
     return bin(mask_int).count("1")
 
 
-def normalize_mac_prefix(raw):
-    """
-    Accept a vendor MAC prefix in any format and normalize to uppercase colon-separated.
-    Accepts: 0c38ab, 0C:38:AB, 0c-38-ab, 0C38AB, 0c:38, etc.
-    Returns: '0C:38:AB' or '0C:38' etc.
-    """
-    # Strip everything that isn't a hex character
-    clean = re.sub(r'[^0-9a-fA-F]', '', raw)
-
-    if len(clean) < 4 or len(clean) > 6 or len(clean) % 2 != 0:
-        return None
-
-    # Insert colons every 2 chars and uppercase
-    pairs = [clean[i:i+2].upper() for i in range(0, len(clean), 2)]
-    return ":".join(pairs)
-
-
 def calc_subnet(ip, netmask):
     """Calculate the network address in CIDR notation."""
     cidr = netmask_to_cidr(netmask)
@@ -116,7 +102,7 @@ def calc_subnet(ip, netmask):
 
 
 def run_scan(subnet, mac_prefix, sudo_pass):
-    """Run nmap scan and filter results by MAC prefix."""
+    """Run nmap scan; filter by MAC prefix unless mac_prefix is None (all devices)."""
     cmd = f"sudo -S nmap -sn {subnet}"
 
     proc = subprocess.Popen(
@@ -137,44 +123,143 @@ def run_scan(subnet, mac_prefix, sudo_pass):
             print(f"\n[!] nmap error:\n{''.join(err_lines)}")
         return []
 
-    # Parse: pair each IP with its MAC, filter by prefix
+    # Parse: pair each IP with its MAC, filter by prefix (None = keep all)
     results = []
     current_ip = None
     current_host = None
+    current_mac = None
+    current_vendor = None
+
+    def flush_host():
+        """Emit the pending host (if any) and reset the block."""
+        nonlocal current_ip, current_host, current_mac, current_vendor
+        if current_ip is None:
+            return
+        if mac_prefix is None or (current_mac and current_mac.startswith(mac_prefix)):
+            results.append({
+                "ip": current_ip,
+                "hostname": current_host,
+                "mac": current_mac,
+                "vendor": current_vendor or "",
+            })
+        current_ip = None
+        current_host = None
+        current_mac = None
+        current_vendor = None
 
     for line in stdout.splitlines():
         report_match = re.search(r'Nmap scan report for\s+(?:(\S+)\s+\()?(\d+\.\d+\.\d+\.\d+)', line)
         if report_match:
+            flush_host()
             current_host = report_match.group(1)  # hostname or None
             current_ip = report_match.group(2)
             continue
 
-        # Bare IP (no hostname)
-        bare_match = re.search(r'Nmap scan report for\s+(\d+\.\d+\.\d+\.\d+)', line)
-        if bare_match and not current_ip:
-            current_ip = bare_match.group(1)
-            current_host = None
-
         mac_match = re.search(r'MAC Address:\s+([0-9A-F:]+)\s*\(?(.*?)\)?$', line, re.IGNORECASE)
         if mac_match and current_ip:
-            mac = mac_match.group(1).upper()
-            vendor = mac_match.group(2).rstrip(")")
-            if mac.startswith(mac_prefix):
-                results.append({
-                    "ip": current_ip,
-                    "hostname": current_host,
-                    "mac": mac,
-                    "vendor": vendor,
-                })
-            current_ip = None
-            current_host = None
+            current_mac = mac_match.group(1).upper()
+            current_vendor = mac_match.group(2).rstrip(")")
+
+    flush_host()
 
     return results
 
 
+def choose_scan_mode():
+    """Ask what to scan for. Returns 1-4."""
+    print("\nScan mode:\n")
+    print("  [1] All devices (no vendor filter)")
+    print("  [2] Filter by vendor MAC prefix")
+    print("  [3] Filter by a saved vendor")
+    print("  [4] Manage saved vendors")
+    print()
+
+    while True:
+        choice = input("Select mode [1-4]: ").strip()
+        if choice in ("1", "2", "3", "4"):
+            return int(choice)
+        print("  Invalid selection, try again.")
+
+
+def pick_saved_vendor():
+    """Choose a saved vendor by number. Returns its MAC prefix or None."""
+    vendors = load_vendors()
+    if not vendors:
+        print("  No saved vendors yet — add some first (option 4).")
+        return None
+
+    names = sorted(vendors, key=str.lower)
+    width = max(len(name) for name in names)
+
+    print("\nSaved vendors:\n")
+    for i, name in enumerate(names, 1):
+        print(f"  [{i}] {name:<{width}}  {vendors[name]}")
+
+    while True:
+        choice = input(f"\nSelect vendor [1-{len(names)}] (blank to go back): ").strip()
+        if not choice:
+            return None
+        try:
+            idx = int(choice) - 1
+        except ValueError:
+            print("  Invalid selection, try again.")
+            continue
+        if 0 <= idx < len(names):
+            return vendors[names[idx]]
+        print("  Invalid selection, try again.")
+
+
+def manage_vendors():
+    """Add and delete saved vendors. Returns to the caller when done."""
+    while True:
+        vendors = load_vendors()
+        names = sorted(vendors, key=str.lower)
+
+        print("\n── Saved vendors ──\n")
+        if vendors:
+            width = max(len(name) for name in names)
+            for i, name in enumerate(names, 1):
+                print(f"  [{i}] {name:<{width}}  {vendors[name]}")
+        else:
+            print("  (none saved yet)")
+        print("\n  [a] add    [d] delete    [b] back")
+
+        choice = input("\nChoice: ").strip().lower()
+
+        if choice == "b":
+            return
+
+        if choice == "a":
+            name = input("Vendor name (e.g. Fanvil): ").strip()
+            prefix = input("MAC prefix, first 2-3 octets (e.g. 0c383e): ").strip()
+            clean, norm, err = add_vendor(name, prefix)
+            if err:
+                print(f"  [!] {err}")
+            else:
+                print(f"  Saved: {clean} → {norm}")
+
+        elif choice == "d":
+            if not vendors:
+                print("  Nothing to delete.")
+                continue
+            pick = input("Number to delete: ").strip()
+            try:
+                name = names[int(pick) - 1]
+            except (ValueError, IndexError):
+                print("  Invalid selection.")
+                continue
+            if remove_vendor(name):
+                print(f"  Deleted: {name}")
+            else:
+                print("  [!] Delete failed.")
+
+        else:
+            print("  Invalid choice.")
+
+
 def main():
     print("╔══════════════════════════════════════╗")
-    print("║       MAC Vendor Scanner v1.0        ║")
+    print("║       MAC Vendor Scanner v1.1        ║")
     print("╚══════════════════════════════════════╝")
     print()
 
@@ -207,29 +292,57 @@ def main():
     subnet = calc_subnet(ip, mask)
     print(f"\n  → Scanning {iface} ({subnet})\n")
 
-    # --- Step 3: MAC prefix input ---
-    while True:
-        raw_prefix = input("Enter vendor MAC prefix (e.g. 0c38ab, 0C:38:AB, 0c-38-ab): ").strip()
-        mac_prefix = normalize_mac_prefix(raw_prefix)
-        if mac_prefix:
-            break
-        print("  Invalid prefix. Enter 4-6 hex characters (the first 2-3 octets).")
+    # --- Step 3: scan mode / vendor filter ---
+    mac_prefix = None
 
-    print(f"  → Filtering by: {mac_prefix}")
-    print()
+    while True:
+        mac_prefix = None
+        mode = choose_scan_mode()
+
+        if mode == 1:  # all devices, no filter
+            break
+
+        if mode == 2:  # raw prefix (a saved vendor's name works too)
+            while True:
+                raw = input("Enter vendor MAC prefix or saved name (e.g. 0c38ab, Fanvil): ").strip()
+                mac_prefix = resolve_prefix(raw)
+                if mac_prefix:
+                    break
+                print("  Invalid prefix. Enter 4-6 hex characters (the first 2-3 octets) "
+                      "or a saved vendor name.")
+            break
+
+        if mode == 3:  # saved vendor
+            mac_prefix = pick_saved_vendor()
+            if mac_prefix:
+                break
+            continue
+
+        manage_vendors()  # mode 4: loop back to the mode menu
+
+    if mac_prefix:
+        print(f"  → Filtering by: {mac_prefix}\n")
+    else:
+        print("  → No filter: listing every device found\n")
 
     # --- Step 4: sudo password ---
     sudo_pass = getpass.getpass("[sudo] password: ")
 
     # --- Step 5: Scan ---
-    print(f"\nScanning {subnet} for devices with MAC starting {mac_prefix} ...")
+    if mac_prefix:
+        print(f"\nScanning {subnet} for devices with MAC starting {mac_prefix} ...")
+    else:
+        print(f"\nScanning {subnet} for all devices ...")
     print("This may take a moment.\n")
 
     results = run_scan(subnet, mac_prefix, sudo_pass)
 
     # --- Step 6: Results ---
     if not results:
-        print(f"No devices found with MAC prefix {mac_prefix}")
+        if mac_prefix:
+            print(f"No devices found with MAC prefix {mac_prefix}")
+        else:
+            print("No devices found on this subnet.")
         return
 
     print(f"Found {len(results)} device(s):\n")
@@ -238,7 +351,8 @@ def main():
 
     for dev in results:
         hostname = dev["hostname"] or "—"
-        print(f"  {dev['ip']:<18} {dev['mac']:<20} {hostname:<25} {dev['vendor']}")
+        mac = dev["mac"] or "—"
+        print(f"  {dev['ip']:<18} {mac:<20} {hostname:<25} {dev['vendor']}")
 
     print()
 
