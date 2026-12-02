@@ -1,6 +1,9 @@
 # MAC Vendor Scanner
 
-A LAN scanner for devices matching a specific vendor MAC prefix — useful for finding all devices from a particular manufacturer (Fanvil, Axis, Shelly, Ubiquiti, etc.) on your network. Ships with both a GUI application and an interactive CLI.
+A LAN scanner for your network's subnets. Create a vendor — a name mapped
+to a MAC prefix — and filter scans to only that vendor's devices, or skip
+the filter and list every device found. Ships with both a GUI application
+and an interactive CLI.
 
 ## Features
 
@@ -8,8 +11,8 @@ A LAN scanner for devices matching a specific vendor MAC prefix — useful for f
 - **Interactive CLI** (`mac_scanner.py`) — same features in the terminal
 - Auto-detects network interfaces and subnets
 - **Scan all devices** — leave the prefix blank to list every device found
+- **Named vendors** — save a prefix under a name you choose, then filter scans to just that vendor, in both the CLI and GUI
 - Accepts MAC prefix in any format (`0c38ab`, `0C:38:AB`, `0c-38-ab`)
-- **Named vendors** — save a prefix under a name (e.g. Fanvil) and scan for it by name, in both the CLI and GUI
 - Shows IP, MAC, hostname, and vendor for each match
 - Works with `ip addr` or `ifconfig` (auto-fallback)
 - **No sudo prompt at scan time** — the installer creates a scoped sudoers rule allowing only `nmap -sn`
@@ -46,9 +49,9 @@ Launch from the app menu, pick an interface, then click **Scan**. The prefix is 
 
 - **Blank prefix** — lists every device on the subnet
 - **Prefix typed** — filters by that MAC prefix
-- **Saved vendor picked** from the dropdown — filters by that vendor's prefix
+- **Saved vendor picked** from the dropdown — filters to just that vendor
 
-Use the **Manage…** button to add, name, or remove saved vendors. Press Enter in the prefix field to scan, or click the button again to cancel.
+Use the **Manage…** button to create, name, or remove saved vendors. Press Enter in the prefix field to scan, or click the button again to cancel.
 
 ### CLI
 
@@ -69,25 +72,7 @@ Scan mode:
   [4] Manage saved vendors
 ```
 
-## Saved Vendors
-
-Both the GUI and CLI share a saved-vendor list stored in
-`~/.config/mac-scanner/vendors.json`. A saved vendor is a friendly name
-mapped to a MAC prefix of 4-6 hex characters (the first 2-3 octets):
-
-- **GUI** — *Manage…* button: add named vendors, remove them, and pick them from the dropdown
-- **CLI** — mode [4] adds and deletes vendors, mode [3] scans by saved vendor, or just type the vendor's name at the prefix prompt and it resolves automatically
-
-## Uninstall
-
-```bash
-sudo rm -rf /opt/mac-scanner
-sudo rm /usr/local/bin/mac-scanner
-sudo rm /usr/share/applications/mac-scanner.desktop
-sudo rm /usr/share/icons/hicolor/scalable/apps/mac-scanner.svg
-sudo rm /etc/sudoers.d/mac-scanner
-rm -r ~/.config/mac-scanner   # optional: removes your saved vendors
-```
+### Sample session
 
 ```
 ╔══════════════════════════════════════╗
@@ -114,10 +99,9 @@ Select mode [1-4]: 3
 
 Saved vendors:
 
-  [1] Fanvil    0C:38:3E
-  [2] Shelly    34:94:54
+  [1] Workshop    0C:38:3E
 
-Select vendor [1-2]: 1
+Select vendor [1-1]: 1
   → Filtering by: 0C:38:3E
 
 Scanning 10.10.2.0/24 for devices with MAC starting 0C:38:3E ...
@@ -126,22 +110,30 @@ Found 3 device(s):
 
   IP                 MAC                  Hostname                  Vendor
   ────────────────── ──────────────────── ───────────────────────── ────────────────────
-  10.10.2.138        0C:38:3E:2F:**:**   —                         Fanvil Technology
-  10.10.2.121        0C:38:3E:1B:**:**   —                         Fanvil Technology
-  10.10.2.139        0C:38:3E:44:**:**   —                         Fanvil Technology
+  10.10.2.138        0C:38:3E:2F:**:**   —                         Workshop Devices
+  10.10.2.121        0C:38:3E:1B:**:**   —                         Workshop Devices
+  10.10.2.139        0C:38:3E:44:**:**   —                         Workshop Devices
 ```
 
-## Common Vendor Prefixes
+## Saved Vendors
 
-| Vendor | Prefix |
-|--------|--------|
-| Fanvil | `0C:38:3E` |
-| Axis | `B8:A4:4F`, `AC:CC:8E` |
-| Shelly | `34:94:54`, `98:CD:AC`, `C8:2B:96` |
-| Ubiquiti | `FC:EC:DA`, `78:8A:20` |
-| Hikvision | `C0:56:E3`, `44:19:B6` |
-| Dahua | `3C:EF:8C`, `A0:BD:1D` |
-| Yealink | `80:5E:C0` |
+Both the GUI and CLI share a saved-vendor list stored in
+`~/.config/mac-scanner/vendors.json`. A saved vendor is a friendly name
+mapped to a MAC prefix of 4-6 hex characters (the first 2-3 octets):
+
+- **GUI** — *Manage…* button: create named vendors, remove them, and pick them from the dropdown
+- **CLI** — mode [4] creates and deletes vendors, mode [3] scans by saved vendor, or just type the vendor's name at the prefix prompt and it resolves automatically
+
+## Uninstall
+
+```bash
+sudo rm -rf /opt/mac-scanner
+sudo rm /usr/local/bin/mac-scanner
+sudo rm /usr/share/applications/mac-scanner.desktop
+sudo rm /usr/share/icons/hicolor/scalable/apps/mac-scanner.svg
+sudo rm /etc/sudoers.d/mac-scanner
+rm -r ~/.config/mac-scanner   # optional: removes your saved vendors
+```
 
 ## License
 
